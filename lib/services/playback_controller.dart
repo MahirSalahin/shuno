@@ -7,6 +7,7 @@ import 'package:just_audio/just_audio.dart';
 
 import '../models/youtube_search_item.dart';
 import 'audio_handler.dart';
+import 'chunked_youtube_audio_source.dart';
 import 'storage_service.dart';
 import 'youtube_service.dart';
 
@@ -535,10 +536,22 @@ class PlaybackController extends ChangeNotifier {
         );
         if (_disposed) return;
 
-        audioSource = AudioSource.uri(
-          url,
-          tag: mediaItem,
-        );
+        final streamInfo = url.host.contains('googlevideo.com')
+            ? _youtubeService.getCachedAudioStream(url)
+            : null;
+        if (streamInfo != null && streamInfo.contentLength > 0) {
+          audioSource = ChunkedYouTubeAudioSource(
+            url: streamInfo.url,
+            totalBytes: streamInfo.contentLength,
+            contentType: streamInfo.contentType,
+            tag: mediaItem,
+          );
+        } else {
+          audioSource = AudioSource.uri(
+            url,
+            tag: mediaItem,
+          );
+        }
         await player.setAudioSource(
           audioSource,
           initialPosition: startPos,

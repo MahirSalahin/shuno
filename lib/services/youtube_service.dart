@@ -1,8 +1,11 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart'
+    hide AudioStreamInfo;
 
+import '../models/audio_stream_info.dart';
 import '../models/youtube_channel_item.dart';
 import '../models/youtube_playlist_item.dart';
 import '../models/youtube_search_item.dart';
@@ -61,11 +64,13 @@ class YoutubeService {
   YoutubeExplode get _yt => _client ??= YoutubeExplode();
 
   final Map<String, _CachedStreamUrl> _streamUrlCache = {};
+  final Map<String, AudioStreamInfo> _audioStreamCache = {};
   final Map<String, _CachedSearchResult> _searchCache = {};
   final Map<String, Future<Uri>> _inFlightResolutions = {};
 
   void dispose() {
     _streamUrlCache.clear();
+    _audioStreamCache.clear();
     _searchCache.clear();
     _inFlightResolutions.clear();
     _client?.close();
@@ -73,11 +78,20 @@ class YoutubeService {
   }
 
   void clearCachedUrl(String videoId) {
-    _streamUrlCache.remove('$videoId-true');
-    _streamUrlCache.remove('$videoId-false');
+    final removedTrue = _streamUrlCache.remove('$videoId-true');
+    final removedFalse = _streamUrlCache.remove('$videoId-false');
+    if (removedTrue != null) {
+      _audioStreamCache.remove(removedTrue.url.toString());
+    }
+    if (removedFalse != null) {
+      _audioStreamCache.remove(removedFalse.url.toString());
+    }
     _inFlightResolutions.remove('$videoId-true');
     _inFlightResolutions.remove('$videoId-false');
   }
+
+  AudioStreamInfo? getCachedAudioStream(Uri url) =>
+      _audioStreamCache[url.toString()];
 
   @visibleForTesting
   bool hasCachedUrl(String videoId, {bool highQuality = true}) {
@@ -138,54 +152,225 @@ class YoutubeService {
     }
   }
 
+  /// Returns playable audio stream metadata (URL, byte length, MIME type) for [videoId].
+  Future<AudioStreamInfo> getAudioStream(
+    String videoId, {
+    bool highQuality = true,
+  }) async {
+    final url = await resolveAudioUrl(videoId, highQuality: highQuality);
+    final cached = _audioStreamCache[url.toString()];
+    if (cached != null && cached.contentLength > 0) {
+      return cached;
+    }
+    final probedLength = await _probeContentLength(url);
+    final info = AudioStreamInfo(
+      url: url,
+      contentLength: probedLength,
+      contentType: 'audio/mp4',
+      fileExtension: 'm4a',
+    );
+    _cacheAudioStream(info);
+    return info;
+  }
+
+  void _cacheAudioStream(AudioStreamInfo stream) {
+    if (_audioStreamCache.length >= 50) {
+      _audioStreamCache.remove(_audioStreamCache.keys.first);
+    }
+    _audioStreamCache[stream.url.toString()] = stream;
+  }
+
   @visibleForTesting
   Future<Uri> resolveAudioUrlInternal(
     String videoId, {
     required bool highQuality,
     required String cacheKey,
   }) async {
-    final youtube = _yt;
-    StreamManifest manifest;
-    try {
-      // Query InnerTube API directly with mobile clients to avoid web watch page rate-limiting (429)
-      manifest = await youtube.videos.streamsClient
-          .getManifest(
-            videoId,
-            ytClients: [
-              YoutubeApiClient.androidSdkless,
-              YoutubeApiClient.ios,
-              YoutubeApiClient.androidMusic,
-            ],
-            requireWatchPage: false,
-          )
-          .timeout(const Duration(seconds: 20));
-    } catch (e) {
-      if (kDebugMode) debugPrint('InnerTube direct manifest fetch failed ($e), falling back...');
-      manifest = await youtube.videos.streamsClient
-          .getManifest(videoId)
-          .timeout(const Duration(seconds: 25));
-    }
+    final parsedId = VideoId.fromString(videoId).value;
 
-    // Prioritize Stream 18 (universal 360p MP4 with AAC stereo audio, ratebypass=yes, unthrottled)
-    final stream18 = manifest.muxed.where((s) => s.tag == 18).firstOrNull;
-    if (stream18 != null) {
-      return _cacheResolvedUrl(cacheKey, stream18.url);
-    }
-
-    if (manifest.audioOnly.isEmpty) {
-      if (manifest.muxed.isNotEmpty) {
-        return _cacheResolvedUrl(cacheKey, manifest.muxed.first.url);
+    Object? lastError;
+    for (final client in [
+      YoutubeApiClient.androidSdkless,
+      YoutubeApiClient.ios,
+    ]) {
+      try {
+        final stream = await _fetchInnerTubeAudioStream(
+          parsedId,
+          client: client,
+          highQuality: highQuality,
+        );
+        if (stream != null) {
+          _cacheAudioStream(stream);
+          return _cacheResolvedUrl(cacheKey, stream.url);
+        }
+      } catch (e) {
+        lastError = e;
+        if (kDebugMode) {
+          debugPrint('InnerTube player fetch failed ($e), trying next client...');
+        }
       }
-      throw StateError('This video has no playable audio stream.');
     }
-    final mp4 = manifest.audioOnly.where(
-      (stream) => stream.container == StreamContainer.mp4,
+
+    try {
+      final manifest = await _yt.videos.streamsClient
+          .getManifest(parsedId)
+          .timeout(const Duration(seconds: 20));
+      final stream18 = manifest.muxed.where((s) => s.tag == 18).firstOrNull;
+      if (stream18 != null) {
+        _cacheAudioStream(AudioStreamInfo(
+          url: stream18.url,
+          contentLength: stream18.size.totalBytes,
+          contentType: 'video/mp4',
+          fileExtension: 'mp4',
+        ));
+        return _cacheResolvedUrl(cacheKey, stream18.url);
+      }
+      if (manifest.audioOnly.isNotEmpty) {
+        final mp4 = manifest.audioOnly.where(
+          (s) => s.container == StreamContainer.mp4,
+        );
+        final pool = mp4.isNotEmpty ? mp4 : manifest.audioOnly;
+        final stream = highQuality
+            ? pool.withHighestBitrate()
+            : (pool.length > 1 ? pool.elementAt(pool.length ~/ 2) : pool.first);
+        final isMp4 = stream.container == StreamContainer.mp4;
+        _cacheAudioStream(AudioStreamInfo(
+          url: stream.url,
+          contentLength: stream.size.totalBytes,
+          contentType: isMp4 ? 'audio/mp4' : 'audio/${stream.container.name}',
+          fileExtension: isMp4 ? 'm4a' : stream.container.name,
+        ));
+        return _cacheResolvedUrl(cacheKey, stream.url);
+      }
+    } catch (e) {
+      lastError ??= e;
+    }
+
+    if (lastError != null) {
+      throw lastError;
+    }
+    throw StateError('This video has no playable audio stream.');
+  }
+
+  Future<AudioStreamInfo?> _fetchInnerTubeAudioStream(
+    String videoId, {
+    required YoutubeApiClient client,
+    required bool highQuality,
+  }) async {
+    final clientCtx = client.payload['context']?['client'] as Map<String, dynamic>?;
+    final userAgent = clientCtx?['userAgent']?.toString();
+
+    final body = <String, dynamic>{
+      ...client.payload,
+      'videoId': videoId,
+      'contentCheckOk': true,
+      'racyCheckOk': true,
+    };
+
+    final response = await http
+        .post(
+          Uri.parse(client.apiUrl),
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': ?userAgent,
+          },
+          body: jsonEncode(body),
+        )
+        .timeout(const Duration(seconds: 15));
+
+    if (response.statusCode != 200) {
+      throw HttpException('InnerTube player returned ${response.statusCode}');
+    }
+
+    final json = jsonDecode(response.body) as Map<String, dynamic>;
+    final playability = json['playabilityStatus'] as Map<String, dynamic>?;
+    final status = playability?['status']?.toString();
+    if (status != null && status != 'OK') {
+      final reason = playability?['reason']?.toString() ?? status;
+      throw StateError('Video unplayable: $reason');
+    }
+
+    final streamingData = json['streamingData'] as Map<String, dynamic>?;
+    if (streamingData == null) return null;
+
+    final formats = (streamingData['formats'] as List?)
+            ?.whereType<Map<String, dynamic>>()
+            .toList() ??
+        const <Map<String, dynamic>>[];
+    final adaptive = (streamingData['adaptiveFormats'] as List?)
+            ?.whereType<Map<String, dynamic>>()
+            .toList() ??
+        const <Map<String, dynamic>>[];
+
+    final format18 = formats
+        .where((f) => f['itag'] == 18 && f['url'] != null)
+        .firstOrNull;
+    if (format18 != null) {
+      final uri = Uri.parse(format18['url'].toString());
+      final len = int.tryParse(format18['contentLength']?.toString() ?? '') ??
+          await _probeContentLength(uri);
+      return AudioStreamInfo(
+        url: uri,
+        contentLength: len,
+        contentType: 'video/mp4',
+        fileExtension: 'mp4',
+      );
+    }
+
+    final audioFormats = adaptive.where((f) {
+      final url = f['url']?.toString();
+      final mime = f['mimeType']?.toString() ?? '';
+      return url != null && url.isNotEmpty && mime.startsWith('audio/');
+    }).toList();
+
+    if (audioFormats.isEmpty) return null;
+
+    final mp4Audio = audioFormats
+        .where((f) => (f['mimeType']?.toString() ?? '').startsWith('audio/mp4'))
+        .toList();
+    final pool = mp4Audio.isNotEmpty ? mp4Audio : audioFormats;
+    pool.sort((a, b) {
+      final brA = (a['bitrate'] as num?)?.toInt() ?? 0;
+      final brB = (b['bitrate'] as num?)?.toInt() ?? 0;
+      return brA.compareTo(brB);
+    });
+
+    final chosen = highQuality
+        ? pool.last
+        : (pool.length > 1 ? pool[pool.length ~/ 2] : pool.first);
+
+    final uri = Uri.parse(chosen['url'].toString());
+    final rawMime = (chosen['mimeType']?.toString() ?? 'audio/mp4').split(';').first.trim();
+    final ext = rawMime == 'audio/mp4'
+        ? 'm4a'
+        : rawMime.split('/').last;
+    final len = int.tryParse(chosen['contentLength']?.toString() ?? '') ??
+        await _probeContentLength(uri);
+
+    return AudioStreamInfo(
+      url: uri,
+      contentLength: len,
+      contentType: rawMime,
+      fileExtension: ext,
     );
-    final pool = mp4.isNotEmpty ? mp4 : manifest.audioOnly;
-    final stream = highQuality
-        ? pool.withHighestBitrate()
-        : (pool.length > 1 ? pool.elementAt(pool.length ~/ 2) : pool.first);
-    return _cacheResolvedUrl(cacheKey, stream.url);
+  }
+
+  Future<int> _probeContentLength(Uri url) async {
+    try {
+      final res = await http.get(
+        url,
+        headers: const {'Range': 'bytes=0-0'},
+      ).timeout(const Duration(seconds: 10));
+      final contentRange = res.headers['content-range'];
+      if (contentRange != null) {
+        final slashIdx = contentRange.lastIndexOf('/');
+        if (slashIdx != -1) {
+          final total = int.tryParse(contentRange.substring(slashIdx + 1).trim());
+          if (total != null && total > 0) return total;
+        }
+      }
+    } catch (_) {}
+    return 0;
   }
 
   Future<List<YoutubeSearchItem>> search(String query) async {

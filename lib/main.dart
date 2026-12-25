@@ -47,7 +47,10 @@ Future<void> main() async {
     audioHandler: audioHandler,
   );
   audioHandler?.attachController(playbackController);
-  final downloadService = DownloadService(storageService: storageService);
+  final downloadService = DownloadService(
+    storageService: storageService,
+    youtubeService: youtubeService,
+  );
 
   runApp(
     ShunoApp(

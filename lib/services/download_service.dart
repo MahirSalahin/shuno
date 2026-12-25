@@ -3,11 +3,11 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 import '../models/download_item.dart';
 import '../models/youtube_search_item.dart';
 import 'storage_service.dart';
+import 'youtube_service.dart';
 
 enum DownloadStatus {
   connecting,
@@ -61,11 +61,14 @@ class _DownloadCancelledException implements Exception {}
 class DownloadService extends ChangeNotifier {
   DownloadService({
     required StorageService storageService,
+    YoutubeService? youtubeService,
     Directory? downloadDir,
   })  : _storageService = storageService,
+        _youtubeService = youtubeService ?? YoutubeService(),
         _overrideDownloadDir = downloadDir;
 
   final StorageService _storageService;
+  final YoutubeService _youtubeService;
   final Directory? _overrideDownloadDir;
 
   final Map<String, ActiveDownloadTask> _tasks = {};
@@ -109,57 +112,21 @@ class DownloadService extends ChangeNotifier {
     _tasks[item.id] = task;
     notifyListeners();
 
-    final yt = YoutubeExplode();
     IOSink? sink;
     File? targetFile;
 
     try {
-      StreamManifest manifest;
-      try {
-        manifest = await yt.videos.streamsClient
-            .getManifest(
-              item.id,
-              ytClients: [
-                YoutubeApiClient.androidSdkless,
-                YoutubeApiClient.ios,
-                YoutubeApiClient.androidMusic,
-              ],
-              requireWatchPage: false,
-            )
-            .timeout(const Duration(seconds: 25));
-      } catch (_) {
-        manifest = await yt.videos.streamsClient
-            .getManifest(item.id)
-            .timeout(const Duration(seconds: 30));
-      }
+      final streamInfo = await _youtubeService.getAudioStream(
+        item.id,
+        highQuality: true,
+      );
 
       if (_cancelledIds.contains(item.id)) {
         throw _DownloadCancelledException();
       }
 
-      // Prioritize Stream 18 (universal 360p MP4 with AAC audio, unthrottled with ratebypass=yes)
-      // Fall back to pure audio-only streams if itag 18 is not available.
-      final stream18 = manifest.muxed.where((s) => s.tag == 18).firstOrNull;
-      final audioStreams = manifest.audioOnly;
-      final StreamInfo streamInfo;
-      final String fileExt;
-
-      if (stream18 != null) {
-        streamInfo = stream18;
-        fileExt = 'mp4';
-      } else if (audioStreams.isNotEmpty) {
-        final mp4Streams = audioStreams.where(
-          (s) => s.container == StreamContainer.mp4,
-        );
-        streamInfo = (mp4Streams.isNotEmpty ? mp4Streams : audioStreams)
-            .withHighestBitrate();
-        fileExt = streamInfo.container == StreamContainer.mp4 ? 'm4a' : streamInfo.container.name;
-      } else if (manifest.muxed.isNotEmpty) {
-        streamInfo = manifest.muxed.first;
-        fileExt = 'mp4';
-      } else {
-        throw StateError('No playable stream found for this track.');
-      }
+      final streamUrl = streamInfo.url;
+      final fileExt = streamInfo.fileExtension;
 
       final downloadsDir = await _getDownloadsDirPath();
       final filePath = '$downloadsDir/${item.id}.$fileExt';
@@ -169,7 +136,7 @@ class DownloadService extends ChangeNotifier {
       }
 
       task.status = DownloadStatus.downloading;
-      final totalBytes = streamInfo.size.totalBytes;
+      final totalBytes = streamInfo.contentLength;
       task.totalBytes = totalBytes;
       task.receivedBytes = 0;
       task.progress = 0.0;
@@ -203,7 +170,7 @@ class DownloadService extends ChangeNotifier {
 
               try {
                 final req = await httpClient
-                    .getUrl(streamInfo.url)
+                    .getUrl(streamUrl)
                     .timeout(const Duration(seconds: 25));
                 req.headers.set('Range', 'bytes=$start-$end');
                 final res = await req.close().timeout(const Duration(seconds: 25));
@@ -238,7 +205,7 @@ class DownloadService extends ChangeNotifier {
           }
         } else {
           // Fallback if totalBytes is unknown
-          final req = await httpClient.getUrl(streamInfo.url);
+          final req = await httpClient.getUrl(streamUrl);
           final res = await req.close();
           await for (final chunk in res) {
             if (_cancelledIds.contains(item.id)) {
@@ -301,7 +268,6 @@ class DownloadService extends ChangeNotifier {
       task.errorMessage = _cleanErrorMessage(e);
       notifyListeners();
     } finally {
-      yt.close();
       _cancelledIds.remove(item.id);
     }
   }
