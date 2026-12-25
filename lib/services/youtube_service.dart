@@ -67,12 +67,34 @@ class YoutubeService {
   final Map<String, AudioStreamInfo> _audioStreamCache = {};
   final Map<String, _CachedSearchResult> _searchCache = {};
   final Map<String, Future<Uri>> _inFlightResolutions = {};
+  String? _visitorData;
+  DateTime? _visitorDataFetchedAt;
+
+  static const _visionOsClient = YoutubeApiClient({
+    'context': {
+      'client': {
+        'clientName': 'VISIONOS',
+        'clientVersion': '0.1',
+        'deviceMake': 'Apple',
+        'deviceModel': 'RealityDevice14,1',
+        'osName': 'visionOS',
+        'osVersion': '1.3.21O771',
+        'userAgent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15',
+        'hl': 'en',
+        'timeZone': 'UTC',
+        'utcOffsetMinutes': 0,
+      },
+    },
+  }, 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
 
   void dispose() {
     _streamUrlCache.clear();
     _audioStreamCache.clear();
     _searchCache.clear();
     _inFlightResolutions.clear();
+    _visitorData = null;
+    _visitorDataFetchedAt = null;
     _client?.close();
     _client = null;
   }
@@ -189,7 +211,9 @@ class YoutubeService {
     final parsedId = VideoId.fromString(videoId).value;
 
     Object? lastError;
+    final visitorData = await _getVisitorData();
     for (final client in [
+      _visionOsClient,
       YoutubeApiClient.androidSdkless,
       YoutubeApiClient.ios,
     ]) {
@@ -198,6 +222,7 @@ class YoutubeService {
           parsedId,
           client: client,
           highQuality: highQuality,
+          visitorData: client == _visionOsClient ? visitorData : null,
         );
         if (stream != null) {
           _cacheAudioStream(stream);
@@ -252,16 +277,52 @@ class YoutubeService {
     throw StateError('This video has no playable audio stream.');
   }
 
+  Future<String?> _getVisitorData() async {
+    final cached = _visitorData;
+    final fetchedAt = _visitorDataFetchedAt;
+    if (cached != null &&
+        fetchedAt != null &&
+        DateTime.now().difference(fetchedAt) < const Duration(hours: 1)) {
+      return cached;
+    }
+    try {
+      final response = await http
+          .get(Uri.parse('https://www.youtube.com/sw.js_data'))
+          .timeout(const Duration(seconds: 10));
+      if (response.statusCode == 200) {
+        final match = RegExp(r'"(Cgt[a-zA-Z0-9_\-%]+)"').firstMatch(response.body);
+        final token = match?.group(1);
+        if (token != null) {
+          _visitorData = token;
+          _visitorDataFetchedAt = DateTime.now();
+          return token;
+        }
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('Could not fetch YouTube visitor data: $e');
+      }
+    }
+    return cached;
+  }
+
   Future<AudioStreamInfo?> _fetchInnerTubeAudioStream(
     String videoId, {
     required YoutubeApiClient client,
     required bool highQuality,
+    String? visitorData,
   }) async {
-    final clientCtx = client.payload['context']?['client'] as Map<String, dynamic>?;
-    final userAgent = clientCtx?['userAgent']?.toString();
+    final baseContext = client.payload['context'] as Map<String, dynamic>?;
+    final baseClient = baseContext?['client'] as Map<String, dynamic>?;
+    final userAgent = baseClient?['userAgent']?.toString();
+
+    final clientPayload = <String, dynamic>{
+      ...?baseClient,
+      'visitorData': ?visitorData,
+    };
 
     final body = <String, dynamic>{
-      ...client.payload,
+      'context': {'client': clientPayload},
       'videoId': videoId,
       'contentCheckOk': true,
       'racyCheckOk': true,
